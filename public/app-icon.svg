@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="back" x1="220" y1="220" x2="710" y2="780" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B7A6FF"/>
+      <stop offset=".48" stop-color="#9B83F7"/>
+      <stop offset="1" stop-color="#7E63E8"/>
+    </linearGradient>
+    <linearGradient id="front" x1="350" y1="280" x2="790" y2="820" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9C83FF"/>
+      <stop offset=".42" stop-color="#8469F2"/>
+      <stop offset="1" stop-color="#6549D8"/>
+    </linearGradient>
+    <linearGradient id="tab" x1="450" y1="250" x2="620" y2="380" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AD96FF"/>
+      <stop offset="1" stop-color="#8C70F4"/>
+    </linearGradient>
+    <filter id="shadow" x="130" y="190" width="750" height="680" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#3B2B78" flood-opacity=".14"/>
+    </filter>
+    <clipPath id="frontClip">
+      <path d="M320 430V390C320 371.773 334.773 357 353 357H430V270C430 251.773 444.773 237 463 237H609C627.227 237 642 251.773 642 270V357H789C807.227 357 822 371.773 822 390V780C822 798.227 807.227 813 789 813H353C334.773 813 320 798.227 320 780V430Z"/>
+    </clipPath>
+  </defs>
+
+  <g filter="url(#shadow)">
+    <path d="M170 350V260C170 238.954 187.954 221 209 221H410L480 301H719C740.046 301 758 318.954 758 340V740C758 761.046 740.046 779 719 779H209C187.954 779 170 761.046 170 740V350Z" fill="url(#back)"/>
+    <path d="M230 700H370C381.046 700 390 708.954 390 720V780H230V700Z" fill="#A18AF8"/>
+    <path d="M320 430V390C320 371.773 334.773 357 353 357H430V270C430 251.773 444.773 237 463 237H609C627.227 237 642 251.773 642 270V357H789C807.227 357 822 371.773 822 390V780C822 798.227 807.227 813 789 813H353C334.773 813 320 798.227 320 780V430Z" fill="url(#front)"/>
+  </g>
+
+  <g clip-path="url(#frontClip)">
+    <path d="M430 237H642V357H430V237Z" fill="url(#tab)"/>
+    <path d="M760 357H822V813H760V357Z" fill="#5035BE" fill-opacity=".16"/>
+    <path d="M353 357H789" stroke="#FFFFFF" stroke-opacity=".28" stroke-width="5" stroke-linecap="round"/>
+  </g>
+
+  <path d="M356 430H786" stroke="#5B42CE" stroke-width="10" stroke-linecap="round"/>
+  <path d="M593 566H568L734 423L700 384L812 397L800 504L769 468L621 564L593 566Z" fill="#FFFFFF"/>
+</svg>
