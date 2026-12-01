@@ -84,4 +84,24 @@ export const deletePath = (path: string) => invoke<void>("delete_path", { path }
 export const renamePath = (path: string, newName: string) =>
   invoke<string>("rename_path", { path, newName });
 
+export interface OpFailure {
+  source: string;
+  error: string;
+}
+
+export interface OpResult {
+  ok: string[];
+  failed: OpFailure[];
+}
+
+/** 复制或移动（cut=true）多个路径到目标文件夹，同名自动改名 */
+export const copyPaths = (sources: string[], destDir: string, cut: boolean) =>
+  invoke<OpResult>("copy_paths", { sources, destDir, cut });
+
+export interface FileOpProgress {
+  kind: "copy" | "move";
+  done: number;
+  current: string;
+}
+
 export const previewFile = (path: string) => invoke<Preview>("preview_file", { path });

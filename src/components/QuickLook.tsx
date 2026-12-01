@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { openPath as open } from "@tauri-apps/plugin-opener";
 import { previewFile, type Preview } from "../lib/commands";
 import { renderMarkdown } from "../lib/markdown";
 import { Icon } from "./Icons";
@@ -67,17 +68,109 @@ const KIND_LABEL: Record<Kind, string> = {
   other: "文件",
 };
 
+/** 用 pdf.js 把 PDF 渲染到 canvas，绕开 WebView2 内嵌 PDF 阅读器的兼容问题 */
+function PdfPreview({ path }: { path: string }) {
+  const pagesRef = useRef<HTMLDivElement | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [pageInfo, setPageInfo] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    let task: import("pdfjs-dist").PDFDocumentLoadingTask | null = null;
+    let pdf: import("pdfjs-dist").PDFDocumentProxy | null = null;
+
+    const run = async () => {
+      setLoading(true);
+      setFailed(null);
+      setPageInfo("");
+      if (pagesRef.current) pagesRef.current.innerHTML = "";
+
+      try {
+        const pdfjs = await import("pdfjs-dist");
+        const workerUrl = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default;
+        pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+
+        // 优先走 asset 协议读取二进制；跨源受限时回退到 IPC base64
+        let data: Uint8Array;
+        try {
+          const res = await fetch(convertFileSrc(path));
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          data = new Uint8Array(await res.arrayBuffer());
+        } catch {
+          const p = await previewFile(path);
+          if (p.kind !== "pdf") throw new Error(p.content || "无法读取 PDF");
+          const bin = atob(p.content);
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          data = arr;
+        }
+        if (cancelled) return;
+
+        task = pdfjs.getDocument({ data });
+        pdf = await task.promise;
+        if (cancelled) return;
+
+        const host = pagesRef.current;
+        if (!host) return;
+        const width = Math.max(240, Math.min(host.clientWidth - 32, 1200));
+        const limit = Math.min(pdf.numPages, 50);
+        for (let i = 1; i <= limit; i++) {
+          if (cancelled) return;
+          const page = await pdf.getPage(i);
+          const base = page.getViewport({ scale: 1 });
+          const scale = Math.min(width / base.width, 2.5);
+          const viewport = page.getViewport({ scale });
+          const canvas = document.createElement("canvas");
+          canvas.className = "ql-pdf-page";
+          canvas.width = Math.floor(viewport.width);
+          canvas.height = Math.floor(viewport.height);
+          await page.render({ canvas, viewport }).promise;
+          if (cancelled) return;
+          host.appendChild(canvas);
+        }
+
+        if (!cancelled) {
+          setLoading(false);
+          if (pdf.numPages > limit) setPageInfo(`共 ${pdf.numPages} 页，仅显示前 ${limit} 页`);
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setLoading(false);
+          setFailed(String(e));
+        }
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+      void task?.destroy();
+      if (pagesRef.current) pagesRef.current.innerHTML = "";
+    };
+  }, [path]);
+
+  return (
+    <div className="ql-pdf">
+      {loading && <div className="ql-pdf-hint">正在渲染 PDF…</div>}
+      {failed && <div className="ql-pdf-hint">{failed}</div>}
+      <div className="ql-pdf-pages" ref={pagesRef} />
+      {pageInfo && <div className="ql-pdf-hint">{pageInfo}</div>}
+    </div>
+  );
+}
+
 export function QuickLook({ entry, onClose }: { entry: QuickLookEntry; onClose: () => void }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const kind = detect(entry);
 
   useEffect(() => {
     setPreview(null);
     setError(null);
-    if (kind !== "image" && kind !== "text" && kind !== "md" && kind !== "pdf") return;
+    // PDF 走 asset 协议直接交给 WebView 渲染，不再经 IPC 传整份 base64
+    if (kind !== "image" && kind !== "text" && kind !== "md") return;
     let cancelled = false;
     setLoading(true);
     previewFile(entry.path)
@@ -101,25 +194,8 @@ export function QuickLook({ entry, onClose }: { entry: QuickLookEntry; onClose: 
     };
   }, [entry.path, kind]);
 
-  // PDF：base64 -> Blob URL（比 asset 协议 iframe 兼容性更好）
-  useEffect(() => {
-    if (preview?.kind !== "pdf") {
-      setPdfUrl(null);
-      return;
-    }
-    try {
-      const bin = atob(preview.content);
-      const arr = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([arr], { type: "application/pdf" }));
-      setPdfUrl(url);
-      return () => URL.revokeObjectURL(url);
-    } catch {
-      setPdfUrl(null);
-    }
-  }, [preview]);
-
   const assetUrl = kind === "video" ? convertFileSrc(entry.path) : "";
+  const pdfTooLarge = kind === "pdf" && entry.size_bytes > 50 * 1024 * 1024;
   const textLines = preview?.kind === "text" ? preview.content.split("\n") : [];
 
   return (
@@ -152,12 +228,23 @@ export function QuickLook({ entry, onClose }: { entry: QuickLookEntry; onClose: 
           )}
 
           {kind === "pdf" && (
-            loading ? (
-              <div className="ql-empty">加载中…</div>
-            ) : pdfUrl ? (
-              <iframe className="ql-frame" src={pdfUrl} title={entry.name} />
+            pdfTooLarge ? (
+              <div className="ql-empty">
+                <Icon id="i-pdf" size={44} />
+                <div>PDF 超过 50MB，暂不内嵌预览</div>
+                <div className="ql-sub">{entry.path}</div>
+                {error && <div className="ql-sub">{error}</div>}
+                <button
+                  className="btn ghost"
+                  onClick={() => {
+                    open(entry.path).catch(() => setError("无法打开文件"));
+                  }}
+                >
+                  用默认程序打开
+                </button>
+              </div>
             ) : (
-              <div className="ql-empty">{error ?? "无法预览此 PDF"}</div>
+              <PdfPreview path={entry.path} />
             )
           )}
 

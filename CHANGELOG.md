@@ -2,6 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 文件复制 / 剪切 / 粘贴：支持 `Ctrl+C` / `Ctrl+X` / `Ctrl+V` 与右键菜单，文件夹递归复制
+- 同名目标自动生成「名称 - 副本」；跨盘移动自动降级为复制后删除源
+- 剪切待粘贴时源项置灰，状态栏显示剪贴板内容，复制/移动过程显示进度
+
+### 变更
+
+- PDF 快速预览改用 `pdfjs-dist` 渲染到 canvas，规避 WebView2 内嵌 PDF 阅读器的兼容问题
+
+### 技术
+
+- 前端新增依赖 `pdfjs-dist`，用于 PDF 快速预览
+
 ## [0.1.0] - 2026-11-27
 
 首个公开版本。

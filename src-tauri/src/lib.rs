@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -369,6 +369,267 @@ fn rename_path(path: String, new_name: String) -> Result<String, String> {
     }
     std::fs::rename(&old, &new_path).map_err(|e| format!("重命名失败: {}", e))?;
     Ok(new_path.display().to_string())
+}
+
+// ---------- 命令：复制 / 剪切（移动） ----------
+
+#[derive(Serialize)]
+struct OpFailure {
+    source: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct OpResult {
+    /// 成功生成的目标路径
+    ok: Vec<String>,
+    failed: Vec<OpFailure>,
+}
+
+#[derive(Serialize, Clone)]
+struct FileOpProgress {
+    /// copy | move
+    kind: String,
+    /// 已处理的文件数
+    done: u64,
+    current: String,
+}
+
+struct ProgressCtx<'a> {
+    app: &'a tauri::AppHandle,
+    kind: &'a str,
+    done: u64,
+    last: Instant,
+}
+
+impl<'a> ProgressCtx<'a> {
+    fn new(app: &'a tauri::AppHandle, kind: &'a str) -> Self {
+        Self {
+            app,
+            kind,
+            done: 0,
+            last: Instant::now(),
+        }
+    }
+
+    /// 每复制一个文件计数一次，节流上报到前端
+    fn tick(&mut self, path: &Path) {
+        self.done += 1;
+        if self.last.elapsed().as_millis() >= 150 {
+            self.last = Instant::now();
+            let _ = tauri::Emitter::emit(
+                self.app,
+                "file-op-progress",
+                FileOpProgress {
+                    kind: self.kind.to_string(),
+                    done: self.done,
+                    current: path.display().to_string(),
+                },
+            );
+        }
+    }
+}
+
+/// 目标目录已有同名项时，生成「名称 - 副本.ext」式的唯一路径
+fn unique_dest(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+
+    let (stem, ext) = if is_dir {
+        (name.to_string(), String::new())
+    } else {
+        match name.rfind('.') {
+            Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+            _ => (name.to_string(), String::new()),
+        }
+    };
+
+    let mut n = 1u32;
+    loop {
+        let cand = if n == 1 {
+            dir.join(format!("{stem} - 副本{ext}"))
+        } else {
+            dir.join(format!("{stem} - 副本 ({n}){ext}"))
+        };
+        if !cand.exists() {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn norm_lower(p: &Path) -> String {
+    // 尽量规范化（解析 .. 与符号链接），失败时退回原样字符串比较
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    abs.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// candidate 是否等于 ancestor 或位于其下（用于阻止复制文件夹到自身）
+fn is_same_or_child(candidate: &Path, ancestor: &Path) -> bool {
+    let c = norm_lower(candidate);
+    let a = norm_lower(ancestor);
+    c == a || c.starts_with(&format!("{a}\\"))
+}
+
+/// 跨卷移动时 `rename` 会返回「不同设备」错误，需要走复制+删除
+fn crosses_device(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(windows))]
+    {
+        e.raw_os_error() == Some(18) // EXDEV
+    }
+}
+
+fn copy_recursive(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    ctx: &mut ProgressCtx,
+) -> Result<(), String> {
+    // 防御符号链接造成的环
+    if depth > 128 {
+        return Err("目录层级过深，已中止".into());
+    }
+
+    let meta = std::fs::metadata(src).map_err(|e| format!("读取 {} 失败: {}", src.display(), e))?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| format!("创建 {} 失败: {}", dst.display(), e))?;
+        let rd = std::fs::read_dir(src).map_err(|e| format!("读取 {} 失败: {}", src.display(), e))?;
+        for de in rd {
+            let de = de.map_err(|e| format!("读取目录项失败: {}", e))?;
+            let name = de.file_name();
+            copy_recursive(&src.join(&name), &dst.join(&name), depth + 1, ctx)?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 {} 失败: {}", parent.display(), e))?;
+        }
+        std::fs::copy(src, dst).map_err(|e| format!("复制 {} 失败: {}", src.display(), e))?;
+        ctx.tick(src);
+        Ok(())
+    }
+}
+
+fn move_one(src: &Path, dst: &Path, ctx: &mut ProgressCtx) -> Result<(), String> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => {
+            ctx.done += 1;
+            Ok(())
+        }
+        Err(e) if crosses_device(&e) => {
+            // 跨盘：先完整复制，再删除源
+            copy_recursive(src, dst, 0, ctx)?;
+            let res = if src.is_dir() {
+                std::fs::remove_dir_all(src)
+            } else {
+                std::fs::remove_file(src)
+            };
+            res.map_err(|e| format!("已复制但删除源失败 {}: {}", src.display(), e))
+        }
+        Err(e) => Err(format!("移动失败: {}", e)),
+    }
+}
+
+fn copy_paths_impl(
+    app: tauri::AppHandle,
+    sources: Vec<String>,
+    dest_dir: String,
+    cut: bool,
+) -> Result<OpResult, String> {
+    if sources.is_empty() {
+        return Err("没有要操作的项目".into());
+    }
+    let dest_root = PathBuf::from(&dest_dir);
+    if !dest_root.is_dir() {
+        return Err(format!("目标不是文件夹: {}", dest_dir));
+    }
+
+    let kind = if cut { "move" } else { "copy" };
+    let mut ctx = ProgressCtx::new(&app, kind);
+    let mut ok: Vec<String> = Vec::new();
+    let mut failed: Vec<OpFailure> = Vec::new();
+
+    for s in &sources {
+        let src = PathBuf::from(s);
+        if !src.exists() {
+            failed.push(OpFailure {
+                source: s.clone(),
+                error: "路径不存在".into(),
+            });
+            continue;
+        }
+
+        let name = match src.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => {
+                failed.push(OpFailure {
+                    source: s.clone(),
+                    error: "不能操作磁盘根目录".into(),
+                });
+                continue;
+            }
+        };
+
+        let is_dir = src.is_dir();
+        if is_dir && is_same_or_child(&dest_root, &src) {
+            failed.push(OpFailure {
+                source: s.clone(),
+                error: "不能复制或移动到自身或其子目录".into(),
+            });
+            continue;
+        }
+
+        // 剪切到原目录：无需移动，直接视为成功（与资源管理器一致）
+        if cut {
+            if let Some(parent) = src.parent() {
+                if norm_lower(parent) == norm_lower(&dest_root) {
+                    ok.push(src.display().to_string());
+                    continue;
+                }
+            }
+        }
+
+        let target = unique_dest(&dest_root, &name, is_dir);
+        let res = if cut {
+            move_one(&src, &target, &mut ctx)
+        } else {
+            copy_recursive(&src, &target, 0, &mut ctx)
+        };
+
+        match res {
+            Ok(()) => ok.push(target.display().to_string()),
+            Err(e) => failed.push(OpFailure {
+                source: s.clone(),
+                error: e,
+            }),
+        }
+    }
+
+    Ok(OpResult { ok, failed })
+}
+
+/// 把 sources 复制（cut=false）或移动（cut=true）到 dest_dir。
+/// 同名冲突自动生成「副本」名称；文件夹禁止复制到自身子目录。
+#[tauri::command]
+async fn copy_paths(
+    app: tauri::AppHandle,
+    sources: Vec<String>,
+    dest_dir: String,
+    cut: bool,
+) -> Result<OpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || copy_paths_impl(app, sources, dest_dir, cut))
+        .await
+        .map_err(|e| format!("操作任务异常: {}", e))?
 }
 
 // ---------- 命令：文件预览 ----------
@@ -948,6 +1209,7 @@ pub fn run() {
             disk_info,
             delete_path,
             rename_path,
+            copy_paths,
             preview_file,
             global_search,
             global_index_status,

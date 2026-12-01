@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   cancelStorageAnalysis,
   commonDirs,
+  copyPaths,
   deletePath,
   diskInfo,
   globalIndexStatus,
@@ -19,6 +20,7 @@ import {
   type DirEntry,
   type DirStat,
   type DriveInfo,
+  type FileOpProgress,
   type IndexHit,
   type IndexStatus,
   type Preview,
@@ -180,7 +182,8 @@ type View = "list" | "grid";
 interface ContextMenu {
   x: number;
   y: number;
-  entry: Row;
+  /** null 表示在空白处右键 */
+  entry: Row | null;
 }
 
 let tabSeq = 1;
@@ -218,6 +221,9 @@ function App() {
   const [detailOpen, setDetailOpen] = useState(true);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  // 文件剪贴板：cut=true 表示剪切（移动），粘贴后清空
+  const [clip, setClip] = useState<{ paths: string[]; cut: boolean } | null>(null);
+  const [opProgress, setOpProgress] = useState<FileOpProgress | null>(null);
 
   // 存储清理
   const [showStorage, setShowStorage] = useState(false);
@@ -267,6 +273,8 @@ function App() {
   const scrollSyncLock = useRef(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
+  // 防止操作完成后仍有滞后的进度事件把浮层重新点亮
+  const opRunning = useRef(false);
 
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeId) ?? null, [tabs, activeId]);
   const currentPath = activeTab?.path ?? "";
@@ -839,7 +847,8 @@ function App() {
   /* ---------- 预览 ---------- */
 
   useEffect(() => {
-    if (!singleSelected || singleSelected.is_dir) {
+    // 详情面板只展示图片预览；PDF 等文件不再拉整份内容，避免无谓的 IPC/内存开销
+    if (!singleSelected || singleSelected.is_dir || kindOf(singleSelected) !== "img") {
       setPreview(null);
       return;
     }
@@ -910,6 +919,106 @@ function App() {
     }
   }, [selectedEntries, currentPath, toast]);
 
+  /* ---------- 复制 / 剪切 / 粘贴 ---------- */
+
+  const copySelection = useCallback(
+    (cut: boolean) => {
+      if (isHistory) {
+        toast("搜索历史不支持复制");
+        return;
+      }
+      const paths = split && activePane === "right" ? rightSelected : selected;
+      if (paths.length === 0) {
+        toast("请先选择文件");
+        return;
+      }
+      setClip({ paths: [...paths], cut });
+      toast(
+        cut ? `已剪切 ${paths.length} 项，Ctrl+V 粘贴` : `已复制 ${paths.length} 项，Ctrl+V 粘贴`
+      );
+    },
+    [isHistory, split, activePane, rightSelected, selected, toast]
+  );
+
+  // 只刷新受影响的窗格，避免无关窗格被重置
+  const refreshAfterOp = useCallback(
+    (dirs: string[]) => {
+      const set = new Set(dirs.filter(Boolean).map((d) => normPath(d).toLowerCase()));
+      if (activeTab?.kind === "dir" && set.has(normPath(activeTab.path).toLowerCase())) {
+        loadDirectory(activeTab.path);
+      }
+      if (split && rightPath && set.has(normPath(rightPath).toLowerCase())) {
+        loadRightPath(rightPath);
+      }
+    },
+    [activeTab, split, rightPath, loadDirectory, loadRightPath]
+  );
+
+  const pasteInto = useCallback(
+    async (destDir: string) => {
+      if (!clip || clip.paths.length === 0) {
+        toast("剪贴板为空");
+        return;
+      }
+      if (!destDir) {
+        toast("请先打开一个文件夹");
+        return;
+      }
+      const cutting = clip.cut;
+      const paths = clip.paths;
+      opRunning.current = true;
+      setOpProgress({ kind: cutting ? "move" : "copy", done: 0, current: paths[0] ?? "" });
+      try {
+        const res = await copyPaths(paths, destDir, cutting);
+        const okN = res.ok.length;
+        const failN = res.failed.length;
+        const affected = [
+          destDir,
+          ...(cutting ? paths.map((p) => parentPath(p) ?? "") : []),
+        ];
+        refreshAfterOp(affected);
+
+        if (cutting) {
+          // 失败的项留在剪贴板里，方便重试
+          const remain = res.failed.map((f) => f.source);
+          setClip(remain.length ? { paths: remain, cut: true } : null);
+        }
+
+        if (failN === 0) {
+          toast(cutting ? `已移动 ${okN} 项` : `已复制 ${okN} 项`);
+        } else if (okN === 0) {
+          toast(`${cutting ? "移动" : "复制"}失败：${res.failed[0].error}`);
+        } else {
+          toast(
+            `${cutting ? "移动" : "复制"} ${okN} 项，${failN} 项失败：${res.failed[0].error}`
+          );
+        }
+      } catch (e) {
+        toast(String(e));
+      } finally {
+        opRunning.current = false;
+        setOpProgress(null);
+      }
+    },
+    [clip, refreshAfterOp, toast]
+  );
+
+  const pasteActive = useCallback(() => {
+    void pasteInto(split && activePane === "right" ? rightPath : currentPath);
+  }, [pasteInto, split, activePane, rightPath, currentPath]);
+
+  // 右键菜单的粘贴目标：文件夹自身，文件则其父目录，空白处则当前窗格目录
+  const pasteRelativeTo = useCallback(
+    (entry: Row | null) => {
+      if (!entry) {
+        pasteActive();
+        return;
+      }
+      void pasteInto(entry.is_dir ? entry.path : parentPath(entry.path) ?? currentPath);
+    },
+    [pasteActive, pasteInto, currentPath]
+  );
+
   /* ---------- 存储清理 ---------- */
 
   const runStorage = useCallback(async () => {
@@ -938,6 +1047,15 @@ function App() {
 
   useEffect(() => {
     const un = listen<StorageProgress>("storage-progress", (e) => setStorageProgress(e.payload));
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
+
+  useEffect(() => {
+    const un = listen<FileOpProgress>("file-op-progress", (e) => {
+      if (opRunning.current) setOpProgress(e.payload);
+    });
     return () => {
       un.then((f) => f());
     };
@@ -1036,6 +1154,21 @@ function App() {
         return;
       }
       if (typing) return;
+      if (mod && ev.key.toLowerCase() === "c") {
+        ev.preventDefault();
+        copySelection(false);
+        return;
+      }
+      if (mod && ev.key.toLowerCase() === "x") {
+        ev.preventDefault();
+        copySelection(true);
+        return;
+      }
+      if (mod && ev.key.toLowerCase() === "v") {
+        ev.preventDefault();
+        pasteActive();
+        return;
+      }
       if (ev.key === " " && singleSelected && !isHistory) {
         ev.preventDefault();
         setQuickLook(true);
@@ -1097,7 +1230,7 @@ function App() {
   }, [
     displayList, singleSelected, selected, currentPath, activeId, rowH,
     goBack, goForward, goUpActive, refreshActive, startEditPath, addTab, closeTab,
-    startRename, openItem, quickLook, isHistory,
+    startRename, openItem, quickLook, isHistory, copySelection, pasteActive,
   ]);
 
   /* ---------- 虚拟滚动 ---------- */
@@ -1163,6 +1296,8 @@ function App() {
   const sortLabel = { name: "名称", type: "类型", size: "大小", mtime: "修改时间" }[sortKey];
 
   const selectedPaths = new Set(selected);
+  const clipPaths = useMemo(() => new Set(clip?.paths ?? []), [clip]);
+  const isCutRow = (path: string) => !!clip?.cut && clipPaths.has(path);
 
   return (
     <>
@@ -1532,6 +1667,17 @@ function App() {
                       setSelected([]);
                     }
                   }}
+                  onContextMenu={(e) => {
+                    const t = e.target as HTMLElement;
+                    if (
+                      t === contentRef.current ||
+                      t.classList.contains("list-inner") ||
+                      t.classList.contains("grid-view")
+                    ) {
+                      e.preventDefault();
+                      setContextMenu({ x: e.clientX, y: e.clientY, entry: null });
+                    }
+                  }}
                 >
               {view === "list" && (
                 <div className="list-head">
@@ -1573,7 +1719,7 @@ function App() {
                     return (
                       <div
                         key={entry.path}
-                        className={`row ${isSel ? "on" : ""}`}
+                        className={`row ${isSel ? "on" : ""} ${isCutRow(entry.path) ? "cut" : ""}`}
                         style={{ position: "absolute", left: 0, right: 0, top: idx * rowH, height: rowH }}
                         title={isHistory ? `搜索：${entry.name}` : entry.path}
                         onClick={(e) => handleRowClick(entry, idx, e)}
@@ -1626,7 +1772,7 @@ function App() {
                     return (
                       <div
                         key={entry.path}
-                        className={`card ${isSel ? "on" : ""}`}
+                        className={`card ${isSel ? "on" : ""} ${isCutRow(entry.path) ? "cut" : ""}`}
                         title={isHistory ? `搜索：${entry.name}` : entry.path}
                         onClick={(e) => handleRowClick(entry, idx, e)}
                         onDoubleClick={() => openItem(entry)}
@@ -1736,6 +1882,18 @@ function App() {
                         setRightSelected([]);
                       }
                     }}
+                    onContextMenu={(e) => {
+                      const t = e.target as HTMLElement;
+                      if (
+                        t === rightContentRef.current ||
+                        t.classList.contains("list-inner") ||
+                        t.classList.contains("grid-view")
+                      ) {
+                        e.preventDefault();
+                        setActivePane("right");
+                        setContextMenu({ x: e.clientX, y: e.clientY, entry: null });
+                      }
+                    }}
                   >
                     {rightDisplay.length === 0 && !rightLoading ? (
                       <div className="empty">
@@ -1754,7 +1912,7 @@ function App() {
                           return (
                             <div
                               key={entry.path}
-                              className={`row ${isSel ? "on" : ""}`}
+                              className={`row ${isSel ? "on" : ""} ${isCutRow(entry.path) ? "cut" : ""}`}
                               style={{ position: "absolute", left: 0, right: 0, top: idx * rowH, height: rowH }}
                               title={entry.path}
                               onClick={() => setRightSelected([entry.path])}
@@ -1781,7 +1939,7 @@ function App() {
                           return (
                             <div
                               key={entry.path}
-                              className={`card ${isSel ? "on" : ""}`}
+                              className={`card ${isSel ? "on" : ""} ${isCutRow(entry.path) ? "cut" : ""}`}
                               title={entry.path}
                               onClick={() => setRightSelected([entry.path])}
                               onDoubleClick={() => openRightItem(entry)}
@@ -1880,7 +2038,7 @@ function App() {
               )}
 
               <div className="detail-tip">
-                Enter 打开 · F2 重命名 · Del 删除 · Ctrl+C 复制 · 空格 快速预览 · Esc 关闭预览
+                Enter 打开 · F2 重命名 · Del 删除 · Ctrl+C/X/V 复制/剪切/粘贴 · 空格 快速预览 · Esc 关闭预览
               </div>
               <div className="detail-foot">
                 <button className="btn primary" onClick={openSelected} disabled={!singleSelected}>
@@ -1905,6 +2063,14 @@ function App() {
           <span><b>{displayList.length}</b> 项</span>
           <span className="sep" />
           <span>{selected.length ? `已选择 ${selected.length} 项` : "未选择"}</span>
+          {clip && (
+            <>
+              <span className="sep" />
+              <span className="clip-chip" title={clip.paths.join("\n")}>
+                {clip.cut ? "剪切" : "复制"} {clip.paths.length} 项
+              </span>
+            </>
+          )}
           <span className="grow" />
           <span>按{sortLabel} {sortDir === 1 ? "↑" : "↓"}</span>
           <span className="sep" />
@@ -1929,42 +2095,75 @@ function App() {
       {contextMenu && (
         <div
           className="ctx show"
-          style={{ left: Math.min(contextMenu.x, window.innerWidth - 210), top: Math.min(contextMenu.y, window.innerHeight - 300) }}
+          style={{ left: Math.min(contextMenu.x, window.innerWidth - 230), top: Math.min(contextMenu.y, window.innerHeight - 360) }}
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="ctx-title">{contextMenu.entry.name}</div>
-          <div className="ctx-item" onClick={() => { openItem(contextMenu.entry); setContextMenu(null); }}>
-            <Icon id="i-external" size={14} />
-            打开
-            <span className="shortcut">Enter</span>
+          <div className="ctx-title">
+            {contextMenu.entry ? contextMenu.entry.name : baseName(currentPath) || currentPath}
           </div>
-          {contextMenu.entry.is_dir && (
-            <div className="ctx-item" onClick={() => { addTab(contextMenu.entry.path); setContextMenu(null); }}>
-              <Icon id="i-folder" size={14} />
-              在新标签页打开
+
+          {clip && (
+            <div className="ctx-item" onClick={() => { pasteRelativeTo(contextMenu.entry); setContextMenu(null); }}>
+              <Icon id="i-paste" size={14} />
+              粘贴{contextMenu.entry?.is_dir ? `到「${contextMenu.entry.name}」` : "到此文件夹"}
+              <span className="shortcut">Ctrl+V</span>
             </div>
           )}
-          <div className="ctx-item" onClick={() => { copyPath(); setContextMenu(null); }}>
-            <Icon id="i-copy" size={14} />
-            复制路径
-            <span className="shortcut">Ctrl+C</span>
-          </div>
-          <div className="ctx-item" onClick={() => { startRename(contextMenu.entry); setContextMenu(null); }}>
-            <Icon id="i-edit" size={14} />
-            重命名
-            <span className="shortcut">F2</span>
-          </div>
-          <div className="ctx-item" onClick={() => { setDetailOpen(true); setContextMenu(null); }}>
-            <Icon id="i-info" size={14} />
-            属性
-            <span className="shortcut">Alt+Enter</span>
-          </div>
-          <div className="ctx-sep" />
-          <div className="ctx-item danger" onClick={() => { setConfirmDelete([contextMenu.entry.path]); setContextMenu(null); }}>
-            <Icon id="i-trash" size={14} />
-            删除
-            <span className="shortcut">Del</span>
-          </div>
+
+          {!contextMenu.entry && (
+            <div className="ctx-item" onClick={() => { refreshActive(); setContextMenu(null); }}>
+              <Icon id="i-refresh" size={14} />
+              刷新
+              <span className="shortcut">F5</span>
+            </div>
+          )}
+
+          {contextMenu.entry && (
+            <>
+              <div className="ctx-item" onClick={() => { openItem(contextMenu.entry!); setContextMenu(null); }}>
+                <Icon id="i-external" size={14} />
+                打开
+                <span className="shortcut">Enter</span>
+              </div>
+              {contextMenu.entry.is_dir && (
+                <div className="ctx-item" onClick={() => { addTab(contextMenu.entry!.path); setContextMenu(null); }}>
+                  <Icon id="i-folder" size={14} />
+                  在新标签页打开
+                </div>
+              )}
+              <div className="ctx-sep" />
+              <div className="ctx-item" onClick={() => { copySelection(false); setContextMenu(null); }}>
+                <Icon id="i-copy" size={14} />
+                复制
+                <span className="shortcut">Ctrl+C</span>
+              </div>
+              <div className="ctx-item" onClick={() => { copySelection(true); setContextMenu(null); }}>
+                <Icon id="i-cut" size={14} />
+                剪切
+                <span className="shortcut">Ctrl+X</span>
+              </div>
+              <div className="ctx-item" onClick={() => { void copyPath(); setContextMenu(null); }}>
+                <Icon id="i-copy" size={14} />
+                复制路径
+              </div>
+              <div className="ctx-item" onClick={() => { startRename(contextMenu.entry!); setContextMenu(null); }}>
+                <Icon id="i-edit" size={14} />
+                重命名
+                <span className="shortcut">F2</span>
+              </div>
+              <div className="ctx-item" onClick={() => { setDetailOpen(true); setContextMenu(null); }}>
+                <Icon id="i-info" size={14} />
+                属性
+                <span className="shortcut">Alt+Enter</span>
+              </div>
+              <div className="ctx-sep" />
+              <div className="ctx-item danger" onClick={() => { setConfirmDelete([contextMenu.entry!.path]); setContextMenu(null); }}>
+                <Icon id="i-trash" size={14} />
+                删除
+                <span className="shortcut">Del</span>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -2093,6 +2292,22 @@ function App() {
             ))}
             {storageStats && storageStats.length === 0 && <div className="loading">没有符合条件的文件夹</div>}
             {!storageStats && !storageScanning && !storageError && <div className="loading">点击「重新扫描」开始分析</div>}
+          </div>
+        </div>
+      )}
+
+      {/* 复制/移动进度 */}
+      {opProgress && (
+        <div className="op-progress">
+          <Icon id={opProgress.kind === "move" ? "i-cut" : "i-copy"} size={14} />
+          <div className="op-main">
+            <div className="op-line">
+              {opProgress.kind === "move" ? "正在移动" : "正在复制"} · 已处理{" "}
+              {opProgress.done.toLocaleString()} 个文件
+            </div>
+            <div className="op-current" title={opProgress.current}>
+              {opProgress.current}
+            </div>
           </div>
         </div>
       )}

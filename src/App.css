@@ -1105,6 +1105,18 @@ html[data-theme="light"] .meter {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 剪切待粘贴：整行内容变淡，保留选中高亮 */
+.row.cut .c-name,
+.row.cut .c-type,
+.row.cut .c-size,
+.row.cut .c-time {
+  opacity: 0.42;
+}
+.card.cut .ico,
+.card.cut .card-name,
+.card.cut .card-meta {
+  opacity: 0.42;
+}
 
 .ico {
   width: 26px;
@@ -1412,6 +1424,10 @@ html[data-theme="light"] .ico.folder {
   color: var(--text-2);
   font-family: var(--font-num);
 }
+.statusbar .clip-chip {
+  color: var(--accent-2);
+  font-family: var(--font-num);
+}
 .dens {
   display: flex;
   align-items: center;
@@ -1507,6 +1523,43 @@ input[type="range"]::-webkit-slider-thumb {
   font-size: 10px;
   color: var(--text-3);
   font-family: var(--font-num);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 复制/移动进度浮层 */
+.op-progress {
+  position: fixed;
+  right: 16px;
+  bottom: 52px;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 380px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  color: var(--text-2);
+}
+.op-progress .ic {
+  color: var(--accent-2);
+}
+.op-main {
+  min-width: 0;
+}
+.op-line {
+  font-size: 12px;
+  color: var(--text);
+}
+.op-current {
+  margin-top: 2px;
+  font-size: 10.5px;
+  font-family: var(--font-num);
+  color: var(--text-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1844,6 +1897,35 @@ input[type="range"]::-webkit-slider-thumb {
   height: 100%;
   border: 0;
   background: #fff;
+}
+.ql-pdf {
+  align-self: stretch;
+  width: 100%;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+.ql-pdf-pages {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+.ql-pdf-page {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  background: #fff;
+  border-radius: 4px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+}
+.ql-pdf-hint {
+  padding: 6px 0 12px;
+  font-size: 12px;
+  color: var(--text-3);
 }
 .ql-text {
   align-self: flex-start;
